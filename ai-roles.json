@@ -10,7 +10,7 @@
     "model": "sonnet"
   },
   "scanner": {
-    "vendor": "alibaba-qwen",
-    "model": "qwen2.5-coder:3b (local Ollama default)"
+    "vendor": "google",
+    "model": "gemini-3.8-flash"
   }
 }
