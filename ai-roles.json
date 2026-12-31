@@ -1,0 +1,16 @@
+{
+  "_comment": "Record which AI does which job. The fixer and scanner MUST be from different vendors. Edit before your first push (handout Part A).",
+  "developer": {
+    "tool": "not used: starter code is provided",
+    "vendor": "n/a"
+  },
+  "fixer": {
+    "harness": "claude-code",
+    "vendor": "anthropic",
+    "model": "sonnet"
+  },
+  "scanner": {
+    "vendor": "alibaba-qwen",
+    "model": "qwen2.5-coder:3b (local Ollama default)"
+  }
+}

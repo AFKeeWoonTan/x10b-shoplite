@@ -1,0 +1,227 @@
+# Lab X10b: deterministic SAST (ESLint, CodeQL) + an AI scanner, side by side.
+#
+# Before releasing to students, the instructor should pin every third-party action
+# to a full commit SHA (Lab 5 lesson). Tags are used here for readability.
+name: Security Scan (X10b)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- policy
+  policy:
+    name: Policy checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scanner model must come from a different vendor than the fixer
+        env:
+          AI_VENDOR: ${{ vars.AI_VENDOR }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+        run: node scripts/check-ai-roles.mjs
+
+      - name: Block suppressions, weakened tests and config edits in PRs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-pr-guardrails.sh "$BASE_SHA"
+
+  # ---------------------------------------------------------------- tests
+  tests:
+    name: Functional tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  # ---------------------------------------------------------------- ESLint
+  eslint:
+    name: ESLint (deterministic)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Run ESLint with SARIF output
+        id: eslint
+        run: |
+          mkdir -p reports
+          set +e
+          npx eslint . --format @microsoft/eslint-formatter-sarif --output-file reports/eslint.sarif
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to code scanning
+        if: always() && hashFiles('reports/eslint.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/eslint.sarif
+          category: eslint
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sarif-eslint
+          path: reports/eslint.sarif
+          if-no-files-found: warn
+
+      # Unlike Lab 8's "|| true", findings must fail this job.
+      - name: Enforce ESLint gate
+        if: steps.eslint.outputs.exit_code != '0'
+        env:
+          EXIT_CODE: ${{ steps.eslint.outputs.exit_code }}
+        run: |
+          echo "::error::ESLint failed with exit code $EXIT_CODE (1 = rule violations, 2 = ESLint itself crashed)"
+          exit 1
+
+  # ---------------------------------------------------------------- CodeQL
+  codeql:
+    name: CodeQL (deterministic)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:javascript-typescript
+          output: reports/codeql
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sarif-codeql
+          path: reports/codeql/*.sarif
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- AI scanner
+  ai-scan:
+    name: AI scan (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    env:
+      # Configure in Settings > Secrets and variables > Actions (handout Part D).
+      # When AI_BASE_URL is empty, a small open model runs locally on the runner with Ollama.
+      AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+      AI_MODEL: ${{ vars.AI_MODEL }}
+      AI_VENDOR: ${{ vars.AI_VENDOR }}
+      OLLAMA_IMAGE: ollama/ollama:0.17.7          # same version as Lab 10
+      OLLAMA_MODEL: qwen2.5-coder:3b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Start a local model (only if no hosted provider is configured)
+        if: vars.AI_BASE_URL == ''
+        run: |
+          docker run -d --name ollama -p 11434:11434 "$OLLAMA_IMAGE"
+          for i in $(seq 1 30); do curl -sf http://localhost:11434/api/tags >/dev/null && break; sleep 2; done
+          docker exec ollama ollama pull "$OLLAMA_MODEL"
+          {
+            echo "AI_BASE_URL=http://localhost:11434/v1"
+            echo "AI_MODEL=$OLLAMA_MODEL"
+            echo "AI_VENDOR=alibaba-qwen (local Ollama)"
+            echo "RATE_DELAY_MS=0"
+          } >> "$GITHUB_ENV"
+
+      - name: Choose files to scan
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p reports
+          if [ "$EVENT" = "pull_request" ]; then
+            # Review only the files this PR changed (the fixer's patch).
+            git diff --name-only --diff-filter=AM "$BASE_SHA"...HEAD -- 'src/*' > reports/scan-files.txt
+          else
+            find src -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.ts' \) | sort > reports/scan-files.txt
+          fi
+          echo "Files to scan:"; cat reports/scan-files.txt
+          if [ -s reports/scan-files.txt ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Run AI scan
+        id: ai
+        if: steps.select.outputs.any == 'true'
+        continue-on-error: true
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+        run: |
+          export SCAN_FILES="$(cat reports/scan-files.txt)"
+          node scripts/ai-scan.mjs
+
+      - name: Flag an incomplete AI scan
+        if: steps.ai.outcome == 'failure'
+        run: echo "::warning::AI scan was INCOMPLETE (quota, timeout or bad reply). Missing results are not a clean result. See the 'Run AI scan' log."
+
+      - name: Upload to code scanning
+        if: always() && hashFiles('reports/ai-scan.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: reports/ai-scan.sarif
+          category: ai-scan
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sarif-ai
+          path: reports/ai-scan.sarif
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- compare
+  compare:
+    name: Compare scanners
+    needs: [eslint, codeql, ai-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sarif-*
+          path: sarif
+      - name: Build comparison table
+        run: |
+          node scripts/compare-sarif.mjs sarif > comparison.md
+          cat comparison.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparison
+          path: |
+            comparison.md
+            sarif/
