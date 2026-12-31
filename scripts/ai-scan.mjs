@@ -87,9 +87,18 @@ async function callModel(systemPrompt, userPrompt) {
       { role: 'user', content: userPrompt },
     ],
   };
+  let reason = '';
   for (let attempt = 1; attempt <= 4; attempt++) {
     const res = await fetch(`${BASE_URL}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) });
     if (res.status === 429 || res.status >= 500) {
+      // 429 means your quota was exceeded; 5xx means the provider has a problem (503 = busy).
+      reason = res.status === 429 ? 'rate limited (HTTP 429)'
+        : res.status === 503 ? 'model busy (HTTP 503)'
+        : `provider error (HTTP ${res.status})`;
+      if (attempt === 4) {
+        console.warn(`  HTTP ${res.status} (attempt 4/4)`);
+        break;
+      }
       const wait = 15000 * attempt;
       console.warn(`  HTTP ${res.status}; retrying in ${wait / 1000}s (attempt ${attempt}/4)`);
       await sleep(wait);
@@ -103,7 +112,7 @@ async function callModel(systemPrompt, userPrompt) {
     if (!content) throw new Error('empty reply from model');
     return content;
   }
-  throw new Error('rate limited: gave up after 4 attempts');
+  throw new Error(`${reason}: gave up after 4 attempts`);
 }
 
 const LEVEL = { critical: 'error', high: 'error', medium: 'warning', low: 'note' };
